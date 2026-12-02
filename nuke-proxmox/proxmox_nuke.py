@@ -12,6 +12,15 @@ the Proxmox VE API directly and deletes, for a single cluster:
     ("<cluster>-*-cloud-init.iso") in the `local` datastore of each node (a
     failed `proxmox_cloudinit_bootstrap` leaves its seed ISO behind).
 
+It also looks for VMs stuck in "lock: create" in the cluster's VM ID block
+(--vmid-range). Proxmox writes a new VM's config with that lock before it starts
+the create worker; if the worker never starts (PVE bug 8124, "got no worker
+upid"), the config stays behind with no tags, no name and the lock. The tag
+filter can't see it, and the API can't remove it: unlocking or destroying a
+locked VM needs `skiplock`, which PVE grants only to root@pam itself, never to
+an API token. So the nuke reports each one with the `qm` commands to run on the
+node and fails, instead of calling the cluster clean.
+
 Resources are matched by the cluster name that the module stamps on them:
 VMs carry it as their first tag (e.g. tags = [cluster, "bastion"]) and file
 names are "<cluster>-...-cloud-init.yaml" or "<cluster>-...-cloud-init.iso". Nothing else is touched — an empty cluster
@@ -31,6 +40,9 @@ Usage:
   python proxmox_nuke.py --endpoint https://... --api-token '...' \
       --cluster-name dev.example.rocks --insecure
 
+  # also report VMs stuck in "lock: create" in the cluster's VM ID block
+  python proxmox_nuke.py --vmid-range 117000000-117499999
+
   # dry-run (list only, don't delete)
   python proxmox_nuke.py --dry-run
 
@@ -46,6 +58,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -132,6 +145,17 @@ class ProxmoxClient:
         resp.raise_for_status()
         return resp.json()["data"]
 
+    def get_vm_config(self, node: str, vmid: int) -> dict:
+        resp = self._get(f"/nodes/{node}/qemu/{vmid}/config")
+        resp.raise_for_status()
+        return resp.json()["data"] or {}
+
+    def list_active_tasks(self, node: str, vmid: int) -> list[dict]:
+        """Tasks still running on `node` for `vmid`."""
+        resp = self._get(f"/nodes/{node}/tasks", params={"vmid": vmid, "source": "active"})
+        resp.raise_for_status()
+        return resp.json()["data"]
+
     def stop_vm(self, node: str, vmid: int) -> None:
         resp = self._post(f"/nodes/{node}/qemu/{vmid}/status/stop")
         resp.raise_for_status()
@@ -178,6 +202,20 @@ def _vm_matches(vm: dict, cluster: str) -> bool:
     """
     tags = (vm.get("tags") or "").split(";")
     return cluster in tags
+
+
+def parse_vmid_range(raw: str) -> tuple[int, int] | None:
+    """Parse "<min>-<max>" (inclusive). An empty value turns the check off."""
+    raw = raw.strip()
+    if not raw:
+        return None
+    m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", raw)
+    if not m:
+        raise ValueError(f"invalid VM ID range {raw!r}, expected <min>-<max>")
+    lo, hi = int(m.group(1)), int(m.group(2))
+    if lo > hi:
+        raise ValueError(f"invalid VM ID range {raw!r}: min is greater than max")
+    return lo, hi
 
 
 def parse_provider_credentials(raw: str) -> dict[str, str]:
@@ -256,6 +294,61 @@ def _delete_vms(client: ProxmoxClient, vms: list[dict], *, dry_run: bool) -> int
     return pending
 
 
+def _find_stuck_creates(
+    client: ProxmoxClient,
+    all_vms: list[dict],
+    vmid_range: tuple[int, int],
+) -> tuple[list[dict], int]:
+    """Find untagged VMs in `vmid_range` left in "lock: create" by a create that never ran.
+
+    Returns (stuck, pending). `stuck` VMs have the lock and no running task for
+    their ID; nothing will ever clear the lock. `pending` counts the ones whose
+    create task is still running, which deserve another round. Only untagged VMs
+    are considered: a VM tagged with another cluster's name is theirs even if its
+    ID falls in our block, and our own tagged VMs go through _delete_vms.
+    """
+    lo, hi = vmid_range
+    stuck: list[dict] = []
+    pending = 0
+    for vm in all_vms:
+        vmid = int(vm["vmid"])
+        if not lo <= vmid <= hi or (vm.get("tags") or "").strip():
+            continue
+        node = vm["node"]
+        try:
+            lock = client.get_vm_config(node, vmid).get("lock")
+            if lock != "create":
+                log.warning(
+                    "  Untagged VM %s on %s is in the cluster's VM ID block (lock: %s); leaving it alone.",
+                    vmid, node, lock or "none",
+                )
+                continue
+            if client.list_active_tasks(node, vmid):
+                log.info("  VM %s on %s is still being created; checking again next round.", vmid, node)
+                pending += 1
+            else:
+                stuck.append(vm)
+        except Exception as exc:
+            log.warning("  Failed to inspect untagged VM %s on %s: %s", vmid, node, exc)
+            pending += 1
+    return stuck, pending
+
+
+def _report_stuck_creates(stuck: list[dict]) -> None:
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    for vm in stuck:
+        vmid, node = vm["vmid"], vm["node"]
+        msg = (
+            f"VM {vmid} on {node} is stuck in 'lock: create' with no create task running "
+            f"(a create whose worker never started, e.g. PVE 'got no worker upid'). "
+            f"The API token can't remove it. As root on {node}, run: "
+            f"qm unlock {vmid} && qm destroy {vmid} --purge"
+        )
+        log.error("  %s", msg)
+        if in_actions:
+            print(f"::error title=Stuck Proxmox VM {vmid}::{msg}", flush=True)
+
+
 def _delete_files(
     client: ProxmoxClient,
     files: list[tuple[str, str]],
@@ -285,16 +378,23 @@ def nuke(
     max_rounds: int = 5,
     round_delay: int = 10,
     dry_run: bool = False,
+    vmid_range: tuple[int, int] | None = None,
 ) -> bool:
     """Delete every Proxmox resource belonging to `cluster`.
 
-    Returns True if nothing remains, False if resources could not be removed.
+    Returns True if nothing remains, False if resources could not be removed,
+    including VMs stuck in "lock: create" that only root on the node can remove.
     """
+    stuck: list[dict] = []
     for round_num in range(1, max_rounds + 1):
         log.info("--- Nuke round %d / %d ---", round_num, max_rounds)
 
-        # 1. List and filter VMs by tag.
-        vms = [vm for vm in client.list_vms() if _vm_matches(vm, cluster)]
+        # 1. List and filter VMs by tag, and look for stuck creates in our VM ID block.
+        all_vms = client.list_vms()
+        vms = [vm for vm in all_vms if _vm_matches(vm, cluster)]
+        stuck, pending_creates = [], 0
+        if vmid_range:
+            stuck, pending_creates = _find_stuck_creates(client, all_vms, vmid_range)
 
         # 2. List and filter snippets and seed ISOs by file name prefix, per node.
         files: list[tuple[str, str]] = []
@@ -312,10 +412,16 @@ def nuke(
                     list_errors += 1
 
         total = len(vms) + len(files)
-        log.info("  Resources: vms=%d  files=%d  (total=%d)", len(vms), len(files), total)
+        log.info(
+            "  Resources: vms=%d  files=%d  (total=%d)  stuck-creates=%d",
+            len(vms), len(files), total, len(stuck),
+        )
 
         # A listing that failed may have hidden files, so it can't count as clean.
-        if total == 0 and list_errors == 0:
+        if total == 0 and list_errors == 0 and pending_creates == 0:
+            if stuck:
+                _report_stuck_creates(stuck)
+                return False
             log.info("Cluster %s is clean — nothing to nuke.", cluster)
             return True
 
@@ -323,15 +429,22 @@ def nuke(
             log.info("  [dry-run] Listing resources that would be deleted:")
             _delete_vms(client, vms, dry_run=True)
             _delete_files(client, files, dry_run=True)
+            if stuck:
+                _report_stuck_creates(stuck)
             log.info("Dry run complete — no resources were modified.")
             return True
 
         # 3. Delete VMs (removes their firewall rules too), then files.
+        # Stuck creates aren't retried: no amount of waiting clears their lock.
         failures = _delete_vms(client, vms, dry_run=False)
         failures += _delete_files(client, files, dry_run=False)
-        failures += list_errors
+        failures += list_errors + pending_creates
 
         if failures == 0:
+            if stuck:
+                log.info("Tagged resources deleted in round %d.", round_num)
+                _report_stuck_creates(stuck)
+                return False
             log.info("All resources deleted in round %d.", round_num)
             return True
 
@@ -343,6 +456,8 @@ def nuke(
             time.sleep(round_delay)
 
     log.error("Nuke incomplete after %d round(s). Some resources could not be deleted.", max_rounds)
+    if stuck:
+        _report_stuck_creates(stuck)
     return False
 
 
@@ -359,6 +474,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--api-token",    default=None, help="API token user@realm!id=secret [env: PROXMOX_API_TOKEN]")
     p.add_argument("--cluster-name", default=None, help="Cluster name to match   [env: PROXMOX_CLUSTER_NAME]")
     p.add_argument("--insecure",     action="store_true", help="Skip TLS verification [env: PROXMOX_INSECURE]")
+    p.add_argument("--vmid-range",   default=None, help="Cluster's VM ID block <min>-<max>; report VMs stuck in 'lock: create' in it [env: PROXMOX_VMID_RANGE]")
     p.add_argument("--max-rounds",   type=int, default=5,  help="Max retry rounds (default: 5)")
     p.add_argument("--round-delay",  type=int, default=10, help="Seconds between rounds (default: 10)")
     p.add_argument("--dry-run",      action="store_true",  help="List resources without deleting")
@@ -376,7 +492,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    import os
     endpoint  = args.endpoint     or os.environ.get("PROXMOX_ENDPOINT", "")
     api_token = args.api_token    or os.environ.get("PROXMOX_API_TOKEN", "")
     cluster   = args.cluster_name or os.environ.get("PROXMOX_CLUSTER_NAME", "")
@@ -403,10 +518,17 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Missing required config: %s", ", ".join(missing))
         return 1
 
+    try:
+        vmid_range = parse_vmid_range(args.vmid_range or os.environ.get("PROXMOX_VMID_RANGE", ""))
+    except ValueError as exc:
+        log.error("%s", exc)
+        return 1
+
     log.info("proxmox-nuke starting")
     log.info("  API: %s", endpoint)
     log.info("  Cluster: %s", cluster)
     log.info("  Insecure TLS: %s", insecure)
+    log.info("  Stuck-create check: %s", f"{vmid_range[0]}-{vmid_range[1]}" if vmid_range else "off")
     log.info("  Dry run: %s", args.dry_run)
     log.info("  Max rounds: %d  Round delay: %ds", args.max_rounds, args.round_delay)
 
@@ -417,6 +539,7 @@ def main(argv: list[str] | None = None) -> int:
         max_rounds=args.max_rounds,
         round_delay=args.round_delay,
         dry_run=args.dry_run,
+        vmid_range=vmid_range,
     )
     return 0 if ok else 1
 

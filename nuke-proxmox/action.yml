@@ -1,7 +1,9 @@
 name: "GlueKube: nuke Proxmox cluster resources"
 description: >-
   Backstop cleanup for a failed tofu destroy: force-delete every VM tagged with
-  the cluster name and any leftover cloud-init snippets and seed ISOs.
+  the cluster name and any leftover cloud-init snippets and seed ISOs. With
+  vmid-range set, also fail on VMs stuck in "lock: create" in that block, which
+  the API can't remove.
 
 inputs:
   cluster-name:
@@ -23,6 +25,14 @@ inputs:
     description: "Skip TLS verification"
     required: false
     default: "false"
+  vmid-range:
+    description: >-
+      The cluster's VM ID block as "<min>-<max>" (inclusive). When set, untagged VMs in it
+      that are stuck in "lock: create" with no task running are reported with the `qm`
+      commands to remove them, and the nuke fails. An API token can't remove them itself.
+      Empty turns the check off.
+    required: false
+    default: ""
   max-rounds:
     description: "Max retry rounds"
     required: false
@@ -71,6 +81,7 @@ runs:
         PROXMOX_ENDPOINT: ${{ inputs.endpoint }}
         PROXMOX_API_TOKEN: ${{ inputs.api-token }}
         PROXMOX_INSECURE: ${{ inputs.insecure }}
+        PROXMOX_VMID_RANGE: ${{ inputs.vmid-range }}
         # `||` fallbacks: these become argparse ints, and `--max-rounds ''` crashes.
         MAX_ROUNDS: ${{ inputs.max-rounds || '5' }}
         ROUND_DELAY: ${{ inputs.round-delay || '10' }}

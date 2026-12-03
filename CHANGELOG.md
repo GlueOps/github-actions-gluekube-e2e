@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/GlueOps/github-actions-gluekube-e2e/compare/v1.2.0...v1.3.0) (2026-12-03)
+
+
+### Features
+
+* **nuke-proxmox:** fail on VMs stuck in "lock: create" ([#18](https://github.com/GlueOps/github-actions-gluekube-e2e/issues/18)) ([138bd33](https://github.com/GlueOps/github-actions-gluekube-e2e/commit/138bd33b4b5b1b133d2966e5af2700301102aaf1))
+
 ## [1.2.0](https://github.com/GlueOps/github-actions-gluekube-e2e/compare/v1.1.1...v1.2.0) (2026-11-13)
 
 
